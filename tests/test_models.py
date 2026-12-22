@@ -1,8 +1,12 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
+from PIL import Image
 
 from colorizer.models import PatchDiscriminator, UNetGenerator
+from colorizer.train import save_preview
 
 
 class ColorizerModelTests(unittest.TestCase):
@@ -16,7 +20,7 @@ class ColorizerModelTests(unittest.TestCase):
         self.assertTrue(torch.all(generated >= -1).item())
         self.assertTrue(torch.all(generated <= 1).item())
 
-    def test_generator_supports_cifar10_resolution(self) -> None:
+    def test_generator_supports_32_pixel_resolution(self) -> None:
         generator = UNetGenerator(base_channels=4, image_size=32)
         grayscale = torch.randn(1, 1, 32, 32)
 
@@ -34,6 +38,18 @@ class ColorizerModelTests(unittest.TestCase):
         self.assertEqual(logits.shape[0:2], (1, 1))
         self.assertLess(logits.shape[-1], grayscale.shape[-1])
         self.assertLess(logits.shape[-2], grayscale.shape[-2])
+
+    def test_save_preview_writes_grayscale_target_and_generated_image(self) -> None:
+        grayscale = torch.zeros(1, 1, 32, 32)
+        color = torch.zeros(1, 3, 32, 32)
+
+        with TemporaryDirectory() as directory:
+            output_path = Path(directory) / "samples" / "epoch_0001.png"
+            save_preview(grayscale, color, color, output_path)
+
+            with Image.open(output_path) as preview:
+                self.assertEqual(preview.size, (96, 32))
+                self.assertEqual(preview.mode, "RGB")
 
 
 if __name__ == "__main__":

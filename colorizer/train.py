@@ -12,21 +12,31 @@ from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from colorizer.data import CIFAR10ColorizationDataset, ColorizationDataset
+from colorizer.data import ColorizationDataset, PairedColorizationDataset
 from colorizer.models import PatchDiscriminator, UNetGenerator
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train a grayscale-to-color pix2pix GAN.")
-    parser.add_argument("--dataset", choices=("folder", "cifar10"), default="folder")
-    parser.add_argument("--train-dir", type=Path, help="Folder of RGB training images.")
-    parser.add_argument("--data-dir", type=Path, default=Path("data"))
-    parser.add_argument("--val-dir", type=Path, help="Optional folder of validation images for previews.")
+    parser.add_argument(
+        "--train-dir",
+        type=Path,
+        help="Folder of RGB training images; grayscale inputs are generated automatically.",
+    )
+    parser.add_argument(
+        "--color-dir", type=Path, help="Folder of color images in a paired training dataset."
+    )
+    parser.add_argument(
+        "--black-dir", type=Path, help="Folder of matching grayscale training images."
+    )
+    parser.add_argument(
+        "--val-dir", type=Path, help="Optional folder of RGB validation images for previews."
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("runs/colorizer"))
-    parser.add_argument("--image-size", type=int)
+    parser.add_argument("--image-size", type=int, default=256)
     parser.add_argument("--base-channels", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--lambda-l1", type=float, default=100.0)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -42,14 +52,13 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    if args.dataset == "folder" and args.train_dir is None:
-        parser.error("--train-dir is required when --dataset is folder.")
-    if args.dataset == "cifar10" and args.val_dir is not None:
-        parser.error("CIFAR-10 uses its test split for previews; do not set --val-dir.")
-    if args.image_size is None:
-        args.image_size = 32 if args.dataset == "cifar10" else 256
-    if args.batch_size is None:
-        args.batch_size = 64 if args.dataset == "cifar10" else 1
+    paired_dirs_provided = args.color_dir is not None and args.black_dir is not None
+    if (args.color_dir is None) != (args.black_dir is None):
+        parser.error("--color-dir and --black-dir must be supplied together.")
+    if args.train_dir is not None and paired_dirs_provided:
+        parser.error("Use --train-dir or the --color-dir/--black-dir pair, not both.")
+    if args.train_dir is None and not paired_dirs_provided:
+        parser.error("Provide --train-dir or both --color-dir and --black-dir.")
     if args.resume and args.restart:
         parser.error("--resume and --restart cannot be used together.")
     if args.epochs < 1 or args.batch_size < 1 or args.num_workers < 0:
@@ -110,18 +119,23 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
         torch.backends.cudnn.benchmark = True
 
-    if args.dataset == "cifar10":
-        train_dataset = CIFAR10ColorizationDataset(
-            args.data_dir, image_size=args.image_size, train=True, augment=True
+    if args.color_dir is not None:
+        assert args.black_dir is not None
+        train_dataset = PairedColorizationDataset(
+            args.color_dir, args.black_dir, args.image_size, augment=True
         )
-        validation_dataset = CIFAR10ColorizationDataset(
-            args.data_dir, image_size=args.image_size, train=False
-        )
+        dataset_type = "paired"
     else:
-        train_dataset = ColorizationDataset(args.train_dir, args.image_size, augment=True)
-        validation_dataset = (
-            ColorizationDataset(args.val_dir, args.image_size) if args.val_dir else None
+        assert args.train_dir is not None
+        train_dataset = ColorizationDataset(
+            args.train_dir, args.image_size, augment=True
         )
+        dataset_type = "folder"
+    validation_dataset = (
+        ColorizationDataset(args.val_dir, args.image_size) if args.val_dir else None
+    )
+    preview_dataset = validation_dataset or train_dataset
+    preview_gray, preview_color = preview_dataset[0]
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
@@ -155,7 +169,7 @@ def main() -> None:
             if (
                 checkpoint.get("image_size") != args.image_size
                 or checkpoint.get("base_channels") != args.base_channels
-                or checkpoint.get("dataset", args.dataset) != args.dataset
+                or checkpoint.get("dataset", "folder") != dataset_type
             ):
                 raise ValueError(
                     "Resume checkpoint dataset/image-size/base-channels "
@@ -172,10 +186,15 @@ def main() -> None:
     for epoch in range(start_epoch, args.epochs + 1):
         generator.train()
         discriminator.train()
+        discriminator_loss_total = 0.0
+        generator_loss_total = 0.0
+        reconstruction_loss_total = 0.0
+        examples_seen = 0
         progress = tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs}")
         for grayscale, real_color in progress:
             grayscale = grayscale.to(device, non_blocking=True)
             real_color = real_color.to(device, non_blocking=True)
+            batch_size = grayscale.shape[0]
 
             discriminator_optimizer.zero_grad(set_to_none=True)
             with torch.no_grad():
@@ -204,6 +223,10 @@ def main() -> None:
             for parameter in discriminator.parameters():
                 parameter.requires_grad_(True)
 
+            discriminator_loss_total += discriminator_loss.item() * batch_size
+            generator_loss_total += generator_loss.item() * batch_size
+            reconstruction_loss_total += generator_reconstruction.item() * batch_size
+            examples_seen += batch_size
             progress.set_postfix(
                 d=f"{discriminator_loss.item():.3f}",
                 g=f"{generator_loss.item():.3f}",
@@ -212,7 +235,7 @@ def main() -> None:
 
         checkpoint: dict[str, Any] = {
             "epoch": epoch,
-            "dataset": args.dataset,
+            "dataset": dataset_type,
             "image_size": args.image_size,
             "base_channels": args.base_channels,
             "generator": generator.state_dict(),
@@ -222,18 +245,25 @@ def main() -> None:
         }
         save_checkpoint(args.output_dir / "latest.pt", checkpoint)
 
-        if validation_dataset is not None:
-            generator.eval()
-            validation_gray, validation_color = validation_dataset[0]
-            with torch.inference_mode():
-                generated = generator(validation_gray.unsqueeze(0).to(device))
-            save_preview(
-                validation_gray.unsqueeze(0),
-                validation_color.unsqueeze(0),
-                generated.cpu(),
-                args.output_dir / "samples" / f"epoch_{epoch:04d}.png",
-            )
-        print(f"Saved latest checkpoint for epoch {epoch} to {args.output_dir / 'latest.pt'}")
+        generator.eval()
+        with torch.inference_mode():
+            generated = generator(preview_gray.unsqueeze(0).to(device))
+        preview_path = args.output_dir / "samples" / f"epoch_{epoch:04d}.png"
+        save_preview(
+            preview_gray.unsqueeze(0),
+            preview_color.unsqueeze(0),
+            generated.cpu(),
+            preview_path,
+        )
+        print(
+            f"Epoch {epoch}/{args.epochs} complete | "
+            f"D loss: {discriminator_loss_total / examples_seen:.4f} | "
+            f"G loss: {generator_loss_total / examples_seen:.4f} | "
+            f"L1: {reconstruction_loss_total / examples_seen:.4f} | "
+            f"Preview: {preview_path} | "
+            f"Checkpoint: {args.output_dir / 'latest.pt'}",
+            flush=True,
+        )
 
     print(f"Training complete. Use {args.output_dir / 'latest.pt'} for inference.")
 

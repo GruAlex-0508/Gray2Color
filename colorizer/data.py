@@ -8,7 +8,6 @@ import torch
 from PIL import Image, ImageOps
 from torch import Tensor
 from torch.utils.data import Dataset
-from torchvision.datasets import CIFAR10
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
@@ -38,6 +37,21 @@ def _make_pair(
     return image_to_tensor(color.convert("L")), image_to_tensor(color)
 
 
+def _index_images(image_dir: Path) -> dict[Path, Path]:
+    if not image_dir.is_dir():
+        raise NotADirectoryError(f"Image directory does not exist: {image_dir}")
+
+    images: dict[Path, Path] = {}
+    for path in image_dir.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        key = path.relative_to(image_dir).with_suffix("")
+        if key in images:
+            raise ValueError(f"Multiple images have the same relative name in {image_dir}: {key}")
+        images[key] = path
+    return images
+
+
 class ColorizationDataset(Dataset[tuple[Tensor, Tensor]]):
     """Create grayscale inputs from RGB images, so no paired dataset is needed."""
 
@@ -54,11 +68,7 @@ class ColorizationDataset(Dataset[tuple[Tensor, Tensor]]):
 
         self.image_size = image_size
         self.augment = augment
-        self.image_paths = sorted(
-            path
-            for path in self.image_dir.rglob("*")
-            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
-        )
+        self.image_paths = sorted(_index_images(self.image_dir).values())
         if not self.image_paths:
             raise ValueError(f"No supported images found in {self.image_dir}")
 
@@ -76,26 +86,60 @@ class ColorizationDataset(Dataset[tuple[Tensor, Tensor]]):
         return _make_pair(color, self.image_size, self.augment)
 
 
-class CIFAR10ColorizationDataset(Dataset[tuple[Tensor, Tensor]]):
-    """Download/load CIFAR-10 and derive grayscale inputs from its RGB images."""
+class PairedColorizationDataset(Dataset[tuple[Tensor, Tensor]]):
+    """Load matching grayscale and color images from separate folders."""
 
     def __init__(
         self,
-        data_dir: str | Path,
-        image_size: int = 32,
-        train: bool = True,
+        color_dir: str | Path,
+        grayscale_dir: str | Path,
+        image_size: int = 256,
         augment: bool = False,
     ) -> None:
         validate_image_size(image_size)
-        self.dataset = CIFAR10(root=str(data_dir), train=train, download=True)
+        color_images = _index_images(Path(color_dir))
+        grayscale_images = _index_images(Path(grayscale_dir))
+        if not color_images:
+            raise ValueError(f"No supported images found in {color_dir}")
+        if not grayscale_images:
+            raise ValueError(f"No supported images found in {grayscale_dir}")
+
+        color_keys = set(color_images)
+        grayscale_keys = set(grayscale_images)
+        if color_keys != grayscale_keys:
+            missing_grayscale = sorted(color_keys - grayscale_keys)
+            missing_color = sorted(grayscale_keys - color_keys)
+            raise ValueError(
+                "Color/grayscale image filenames do not match. "
+                f"Missing grayscale pairs: {missing_grayscale[:5]}; "
+                f"missing color pairs: {missing_color[:5]}."
+            )
+
+        self.image_pairs = [
+            (grayscale_images[key], color_images[key]) for key in sorted(color_keys)
+        ]
         self.image_size = image_size
         self.augment = augment
 
     def __len__(self) -> int:
-        return len(self.dataset)
+        return len(self.image_pairs)
 
     def __getitem__(self, index: int) -> tuple[Tensor, Tensor]:
-        color, _label = self.dataset[index]
-        if not isinstance(color, Image.Image):
-            raise TypeError("CIFAR-10 returned a non-image sample; expected a PIL image.")
-        return _make_pair(color, self.image_size, self.augment)
+        grayscale_path, color_path = self.image_pairs[index]
+        try:
+            with Image.open(grayscale_path) as source:
+                grayscale = source.convert("L")
+            with Image.open(color_path) as source:
+                color = source.convert("RGB")
+        except (OSError, ValueError) as error:
+            raise RuntimeError(
+                f"Unable to load paired images {grayscale_path} and {color_path}: {error}"
+            ) from error
+
+        size = (self.image_size, self.image_size)
+        grayscale = grayscale.resize(size, Image.Resampling.BICUBIC)
+        color = color.resize(size, Image.Resampling.BICUBIC)
+        if self.augment and random.random() < 0.5:
+            grayscale = ImageOps.mirror(grayscale)
+            color = ImageOps.mirror(color)
+        return image_to_tensor(grayscale), image_to_tensor(color)
